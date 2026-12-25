@@ -248,9 +248,10 @@ function makeAmbientHarness(options = {}) {
     }
   } else {
     connection = {
-      requestRejection: () => {
+      admit() { return options.rejection },
+      requestRejection() {
         authCalls.requestRejection += 1
-        return options.rejection
+        return this.admit()
       },
     }
   }
@@ -360,6 +361,8 @@ test('auth 契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 4
       { peer: {}, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
       { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { principal: { kind: 'user' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { get principal() { throw new Error('peer getter exploded') } }, status: 403, pattern: /forbidden/i },
     ]
     for (const item of cases) {
       const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config', undefined, { mode: 'new', peer: item.peer })
@@ -544,5 +547,18 @@ test('0.3 进程内 /api：AI 下载任务全链路成功（session/create + pro
     assert.deepEqual(calls, ['session/create', 'session/prompt'])
   } finally {
     setConnectionService(null)
+  }
+})
+
+test('auth 契约：旧宿主非法 requestRejection 状态码一律回落 403 非空 JSON', async () => {
+  for (const status of [200, 399, 600, 999, '401', NaN]) {
+    const env = makeAmbientHarness({ rejection: status })
+    try {
+      const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config')
+      assertJsonAuthError(res, 403, /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
   }
 })
