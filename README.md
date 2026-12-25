@@ -35,7 +35,7 @@ dsh plugin --profile web add @weibaohui/dsh-ambient -w
 
 ## AI 下载是怎么跑的
 
-点击「执行下载」后，宿主通过 apiproxy（BrowserAuth cookie + 斜杠 RPC，dsh-sync 同款机器）创建一个**主对话级 agent 会话**（带 bash），把无人值守下载指令发给它，事件泵 300ms 抓取执行输出。你会在按钮下方看到实时进度（`[tool] bash curl …`），完成（或 30 分钟超时）后自动重扫库。单并发：有任务在跑时再点会显示当前进度。
+点击「执行下载」后，宿主通过 apiproxy（DSH 0.3+ 用 `browserPeer` + `createSharedFetchHandler('/api')` 进程内直连斜杠 RPC；旧宿主回退 BrowserAuth cookie）创建一个**主对话级 agent 会话**（带 bash），把无人值守下载指令发给它，事件泵 300ms 抓取执行输出。你会在按钮下方看到实时进度（`[tool] bash curl …`），完成（或 30 分钟超时）后自动重扫库。单并发：有任务在跑时再点会显示当前进度。
 
 指令要点（源码 `src/index.js` 的 `DOWNLOAD_AGENT_PROMPT`）：
 

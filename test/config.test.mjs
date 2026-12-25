@@ -551,7 +551,7 @@ test('0.3 进程内 /api：AI 下载任务全链路成功（session/create + pro
 })
 
 test('auth 契约：旧宿主非法 requestRejection 状态码一律回落 403 非空 JSON', async () => {
-  for (const status of [200, 399, 600, 999, '401', NaN]) {
+  for (const status of [200, 302, 399, 600, 999, '401', NaN, null, true, false, 0]) {
     const env = makeAmbientHarness({ rejection: status })
     try {
       const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config')
