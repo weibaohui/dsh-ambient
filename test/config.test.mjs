@@ -231,3 +231,334 @@ test('后台 AI 下载：apiproxy 建会话 + 事件泵 + done（mock fetch 驱�
     globalThis.fetch = realFetch
   }
 })
+
+// ── DSH 0.3 鉴权契约（路由 auth:'required' + owner peer，旧宿主回退）──────
+
+function makeAmbientHarness(options = {}) {
+  const routes = []
+  const cleanups = []
+  const authCalls = { requestRejection: 0, admit: 0 }
+  let connection
+  if (Object.prototype.hasOwnProperty.call(options, 'connection')) {
+    connection = options.connection
+  } else if (options.mode === 'new') {
+    connection = {
+      requestRejection: () => { authCalls.requestRejection += 1; return 403 },
+      admit: () => { authCalls.admit += 1; return { rejection: 403 } },
+    }
+  } else {
+    connection = {
+      admit() { return options.rejection },
+      requestRejection() {
+        authCalls.requestRejection += 1
+        return this.admit()
+      },
+    }
+  }
+  const tables = new Map()
+  const ctx = {
+    storageDomain: {
+      open: async () => ({
+        table: () => ({ get: (k) => tables.get(k), put: async (k, v) => { tables.set(k, v) } }),
+        close: async () => {},
+      }),
+    },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    effect: (fn) => {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    },
+    logger: { info() {}, warn() {} },
+  }
+  if (connection !== undefined) ctx.connection = connection
+  Host.apply(ctx)
+  const route = routes.find((item) => item.path === '/dsh-ambient/api')
+  assert.ok(route, 'API route must be registered')
+  return { route, ctx, getAuthCalls: () => ({ ...authCalls }), dispose: () => { for (const cleanup of cleanups) try { cleanup() } catch {} } }
+}
+
+function mockReq(method, url, body) {
+  const handlers = {}
+  const req = {
+    method,
+    url,
+    headers: {},
+    on(event, fn) { handlers[event] = fn; return this },
+    emit(event, ...args) { if (handlers[event]) handlers[event](...args) },
+    destroy() {},
+  }
+  queueMicrotask(() => {
+    if (body !== undefined && handlers.data) handlers.data(Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)))
+    if (handlers.end) handlers.end()
+  })
+  return req
+}
+
+function mockRes() {
+  return {
+    status: 0,
+    headers: {},
+    body: '',
+    writeHead(status, headers) {
+      this.status = status
+      this.headers = {}
+      for (const [key, value] of Object.entries(headers || {})) this.headers[key.toLowerCase()] = value
+    },
+    write(chunk) { this.body += String(chunk); return true },
+    end(chunk) { if (chunk !== undefined) this.body += String(chunk) },
+  }
+}
+
+async function callRoute(route, method, url, body, options = {}) {
+  const req = mockReq(method, url, body)
+  const res = mockRes()
+  if (options.mode === 'new') await route.handler(req, res, options.peer)
+  else await route.handler(req, res)
+  let json = null
+  if (res.body) {
+    try { json = JSON.parse(res.body) } catch { /* 原始体断言 */ }
+  }
+  return { status: res.status, headers: res.headers, rawBody: res.body, json }
+}
+
+const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
+
+function assertJsonAuthError(res, status, pattern) {
+  assert.equal(res.status, status)
+  assert.match(res.headers['content-type'] || '', /^application\/json/)
+  assert.match(res.headers['cache-control'] || '', /no-store/)
+  assert.notEqual(res.rawBody, '', '拒绝响应必须是非空 JSON')
+  assert.equal(typeof res.json.error, 'string')
+  assert.ok(res.json.error.length > 0)
+  if (pattern) assert.match(res.json.error, pattern)
+}
+
+test('auth 契约：路由声明 auth required，新宿主 owner peer 读写配置且不触碰旧 connection API', async () => {
+  const env = makeAmbientHarness({ mode: 'new' })
+  try {
+    assert.equal(env.route.auth, 'required')
+    assert.equal(env.route.kind, 'prefix')
+
+    const read = await callRoute(env.route, 'GET', '/dsh-ambient/api/config', undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(read.status, 200)
+    assert.equal(read.json.v, 4)
+
+    const saved = await callRoute(env.route, 'POST', '/dsh-ambient/api/config', { volume: 0.55, scene: 'rain' }, { mode: 'new', peer: ownerPeer() })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.json.volume, 0.55)
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    env.dispose()
+  }
+})
+
+test('auth 契约：新宿主缺失/非 owner/已中止 peer 返回非空 JSON 403/401', async () => {
+  const env = makeAmbientHarness({ mode: 'new' })
+  try {
+    const cases = [
+      { peer: undefined, status: 403, pattern: /peer/i },
+      { peer: null, status: 403, pattern: /peer/i },
+      { peer: {}, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'user' } }, status: 403, pattern: /owner/i },
+      { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { principal: { kind: 'user' }, signal: AbortSignal.abort() }, status: 401, pattern: /unauthorized/i },
+      { peer: { get principal() { throw new Error('peer getter exploded') } }, status: 403, pattern: /forbidden/i },
+    ]
+    for (const item of cases) {
+      const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config', undefined, { mode: 'new', peer: item.peer })
+      assertJsonAuthError(res, item.status, item.pattern)
+    }
+    assert.deepEqual(env.getAuthCalls(), { requestRejection: 0, admit: 0 })
+  } finally {
+    env.dispose()
+  }
+})
+
+test('auth 契约：新宿主下 connection getter 抛错也不影响 owner peer', async () => {
+  const env = makeAmbientHarness({ mode: 'new' })
+  try {
+    Object.defineProperty(env.ctx, 'connection', {
+      configurable: true,
+      get() { throw new Error('connection getter exploded') },
+    })
+    const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config', undefined, { mode: 'new', peer: ownerPeer() })
+    assert.equal(res.status, 200)
+  } finally {
+    env.dispose()
+  }
+})
+
+test('auth 契约：旧宿主 requestRejection 状态码保留且拒绝返回非空 JSON', async () => {
+  for (const status of [401, 403, 503]) {
+    const env = makeAmbientHarness({ rejection: status })
+    try {
+      const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config')
+      assertJsonAuthError(res, status, status === 401 ? /unauthorized/i : status === 503 ? /unavailable/i : /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
+  }
+  const allowed = makeAmbientHarness({ rejection: undefined })
+  try {
+    const ok = await callRoute(allowed.route, 'GET', '/dsh-ambient/api/config')
+    assert.equal(ok.status, 200)
+    assert.deepEqual(allowed.getAuthCalls(), { requestRejection: 1, admit: 0 })
+  } finally {
+    allowed.dispose()
+  }
+})
+
+test('auth 契约：旧宿主 connection 缺失放行，仅 admit 或抛错 fail-closed 403 JSON', async () => {
+  for (const connection of [undefined, null]) {
+    const env = makeAmbientHarness({ connection })
+    try {
+      const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config')
+      assert.equal(res.status, 200)
+    } finally {
+      env.dispose()
+    }
+  }
+  const admitOnly = makeAmbientHarness({ connection: { admit: () => ({ rejection: 403 }) } })
+  try {
+    assertJsonAuthError(await callRoute(admitOnly.route, 'GET', '/dsh-ambient/api/config'), 403, /peer/i)
+  } finally {
+    admitOnly.dispose()
+  }
+  const throwingCall = makeAmbientHarness({ connection: { requestRejection: () => { throw new Error('trust service exploded') } } })
+  try {
+    assertJsonAuthError(await callRoute(throwingCall.route, 'GET', '/dsh-ambient/api/config'), 403, /trust check failed/i)
+  } finally {
+    throwingCall.dispose()
+  }
+  const throwingGetter = makeAmbientHarness()
+  try {
+    Object.defineProperty(throwingGetter.ctx, 'connection', {
+      configurable: true,
+      get() { throw new Error('connection getter exploded') },
+    })
+    assertJsonAuthError(await callRoute(throwingGetter.route, 'GET', '/dsh-ambient/api/config'), 403, /trust check failed/i)
+  } finally {
+    throwingGetter.dispose()
+  }
+})
+
+// ── DSH 0.3 in-process /api 调用（替代已删除的 connection.authenticatedUrl）──
+
+test('0.3 进程内 /api：localApiCaller 用 browserPeer 直连共享 fetch handler，不走网络与 cookie', async () => {
+  const { localApiCaller } = Host.__internals
+  const seen = []
+  const peer = ownerPeer()
+  const connection = {
+    browserPeer: peer,
+    createSharedFetchHandler: (channel) => {
+      assert.equal(channel, '/api')
+      return {
+        fetch: async (request, gotPeer) => {
+          assert.equal(gotPeer, peer)
+          const body = JSON.parse(await request.text())
+          seen.push({ url: request.url, method: request.method, body })
+          return Response.json({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { sessionId: 's-1' } } })
+        },
+      }
+    },
+  }
+  const call = localApiCaller(connection)
+  assert.equal(typeof call, 'function')
+  const out = await call('session/create', { cwd: '/tmp' })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, 'http://dsh.internal/api/session/create')
+  assert.equal(seen[0].method, 'POST')
+  assert.deepEqual(seen[0].body.payload, { args: { request: { cwd: '/tmp' } } })
+  assert.equal(seen[0].body.method, 'session/create')
+  assert.equal(seen[0].body.type, 'client-request')
+  assert.deepEqual(out.res, { ok: true, value: { sessionId: 's-1' } })
+
+  // 旧宿主/缺接口时返回 null（回退 HTTP cookie 路径）
+  assert.equal(localApiCaller(null), null)
+  assert.equal(localApiCaller({}), null)
+  assert.equal(localApiCaller({ createSharedFetchHandler: () => ({ fetch: async () => Response.json({}) }) }), null) // 无 browserPeer
+  assert.equal(localApiCaller({ browserPeer: peer, createSharedFetchHandler: () => ({}) }), null) // 无 fetch
+})
+
+test('0.3 进程内 /api：apiproxy 解析结果、拒绝与错误', async () => {
+  const { apiproxy } = Host.__internals
+  const peer = ownerPeer()
+  let mode = 'ok'
+  const connection = {
+    browserPeer: peer,
+    createSharedFetchHandler: () => ({
+      fetch: async () => {
+        if (mode === 'ok') return Response.json({ result: { ok: true, value: { sessionId: 's-9' } } })
+        if (mode === 'fail') return Response.json({ result: { ok: false, error: { code: 'x', message: 'denied by gateway' } } })
+        if (mode === '403') return new Response('forbidden', { status: 403 })
+        return new Response('not found', { status: 404 })
+      },
+    }),
+  }
+  const { setConnectionService } = Host.__internals
+  setConnectionService(connection)
+  try {
+    assert.deepEqual(await apiproxy('session/create', { cwd: '/tmp' }), { sessionId: 's-9' })
+    mode = 'fail'
+    await assert.rejects(() => apiproxy('session/create', {}), /denied by gateway/)
+    mode = '403'
+    await assert.rejects(() => apiproxy('session/create', {}), /in-process peer 被拒绝 \(403\)/)
+    mode = '404'
+    await assert.rejects(() => apiproxy('session/create', {}), /endpoint not found/)
+  } finally {
+    setConnectionService(null)
+  }
+})
+
+test('0.3 进程内 /api：AI 下载任务全链路成功（session/create + prompt + turn/end，不经 global fetch）', async () => {
+  const { startDownloadJob, serializeDownloadJob, setConnectionService, DOWNLOAD_AGENT_PROMPT } = Host.__internals
+  const calls = []
+  const peer = ownerPeer()
+  const connection = {
+    browserPeer: peer,
+    createSharedFetchHandler: () => ({
+      fetch: async (request, gotPeer) => {
+        assert.equal(gotPeer, peer)
+        const body = JSON.parse(await request.text())
+        calls.push(body.method)
+        if (body.method === 'session/create') {
+          return Response.json({ result: { ok: true, value: { sessionId: 'local-sess-1' } } })
+        }
+        return Response.json({ result: { ok: true, value: {} } })
+      },
+    }),
+  }
+  const events = [
+    { seq: 1, type: 'assistant/chunk', data: { chunk: { type: 'text', text: '进程内启动…' } } },
+    { seq: 2, type: 'turn/end', data: { reason: 'completed' } },
+  ]
+  const sessionsSvc = { get: () => ({ snapshotEvents: () => events }) }
+  setConnectionService(connection)
+  try {
+    const jobs = new Map()
+    const job = startDownloadJob({ prompt: DOWNLOAD_AGENT_PROMPT, dir: '/tmp', jobs, logger: { info() {}, warn() {} }, sessions: sessionsSvc })
+    await new Promise((r) => setTimeout(r, 1500))
+    const s = serializeDownloadJob(job)
+    assert.equal(s.status, 'done')
+    assert.equal(s.code, 0)
+    assert.equal(s.sessionId, 'local-sess-1')
+    assert.ok(s.output.includes('进程内启动'))
+    assert.deepEqual(calls, ['session/create', 'session/prompt'])
+  } finally {
+    setConnectionService(null)
+  }
+})
+
+test('auth 契约：旧宿主非法 requestRejection 状态码一律回落 403 非空 JSON', async () => {
+  for (const status of [200, 302, 399, 600, 999, '401', NaN, null, true, false, 0]) {
+    const env = makeAmbientHarness({ rejection: status })
+    try {
+      const res = await callRoute(env.route, 'GET', '/dsh-ambient/api/config')
+      assertJsonAuthError(res, 403, /forbidden/i)
+      assert.deepEqual(env.getAuthCalls(), { requestRejection: 1, admit: 0 })
+    } finally {
+      env.dispose()
+    }
+  }
+})
