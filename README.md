@@ -81,7 +81,7 @@ link 安装的实例改完源码 `npm run build:client` 后刷新页面即生效
 
 - **storageDomain 表 spec 必须带 `valueSchema`** —— 缺了它存量记录一旦存在整个域打不开（dsh-matrix/fireworks 翻车）。本插件 `valueSchema: { parse: (v) => v }` + `invalidRecords: 'backup-and-skip'`
 - **后台 agent 用 apiproxy 主会话而非 agents.create 子 agent** —— 下载要 bash（curl 二进制音频），子 agent 精简无 bash（dsh-sync 实证）
-- **BrowserAuth cookie 铸造** —— 0.1.2-rc.1 起 `/api` 无凭证一律 401：先 GET `connection.authenticatedUrl()`（303 铸 dsh-auth-* cookie）再带 Cookie 头；RPC 斜杠端点 + `{args:{request}}` 包裹；404 回退 0.1.1 点号端点
+- **后台下载 apiproxy 调用** —— DSH 0.3.0 删除了 `connection.authenticatedUrl()`：改为用 `connection.browserPeer` + `connection.createSharedFetchHandler('/api')` 在进程内直连共享 `/api` RPC（owner peer，不经 HTTP、无需 cookie）；旧宿主（有 `authenticatedUrl` 时）仍沿原路径铸造 BrowserAuth cookie。RPC 斜杠端点 + `{args:{request}}` 包裹；旧宿主 404 回退 0.1.1 点号端点
 - **音频路由路径安全** —— `path.resolve` 后校验必须落在 libraryRoot 子树内；客户端只传 scene+track 下标
 - **迷你播放器回调先捕获值再调 player** —— setVolume→emit→render 会同步重置滑块 value，之后再读 slider.value 拿到旧值（真机抓过：音量永远存不上）
 - **配置场景回退** —— 场景纯目录驱动，config.scene 可能指向已删文件夹：库加载时找不到就回退第一个场景并写回
@@ -97,6 +97,7 @@ link 安装的实例改完源码 `npm run build:client` 后刷新页面即生效
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.1.4 | 0.3.0-rc.4 | 适配 DSH 0.3：路由声明 `auth: 'required'` + owner peer（旧宿主保留 `requestRejection` 回退）；后台 AI 下载改用 `connection.createSharedFetchHandler('/api')` + `browserPeer` 进程内调用替代已删除的 `authenticatedUrl` |
 | 0.1.0 | 0.2.0-rc.2 | 首个公开版本（在 0.2.0-rc.2 真机验证）；engines 声明最低 0.1.7-rc.2。场景纯目录驱动（有什么文件夹就有什么场景）；后台 AI 下载（apiproxy 主会话 + INDEX.md 防重复 + 完成自动重扫）；跨场景/收藏/只播收藏；四种播放模式；智能音量淡入淡出；定时关支持 N 小时与指定时刻；迷你播放器可拖动可收缩 |
 
 > **发版约定**：每次发布新版本时，请在上表追加一行，记录该插件版本实际验证所用的 `@deepseek-ai/dsh` 版本。`package.json` 的 `engines.dsh` 声明最低支持版本；本表记录实际验证版本，二者配合使用。
